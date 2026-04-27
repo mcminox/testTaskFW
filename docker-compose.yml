@@ -1,0 +1,22 @@
+services:
+  app:
+    build: .
+    container_name: testtaskfw-app
+    env_file:
+      - .env
+    ports:
+      - "8080:8080"
+    depends_on:
+      - mongo
+
+  mongo:
+    image: mongo:7
+    container_name: testtaskfw-mongo
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+
+volumes:
+  mongo_data:
