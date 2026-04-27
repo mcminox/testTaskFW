@@ -95,10 +95,11 @@ func main() {
 	mux.HandleFunc("GET /healthz", a.healthz)
 	mux.HandleFunc("GET /api/v1/token", a.issuePair)
 	mux.HandleFunc("POST /api/v1/refresh", a.refreshPair)
+	mux.HandleFunc("GET /demoUi", a.demoUI)
 
 	server := &http.Server{
 		Addr:         cfg.addr,
-		Handler:      withJSONContentType(mux),
+		Handler:      mux,
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 10 * time.Second,
 		IdleTimeout:  30 * time.Second,
@@ -126,6 +127,81 @@ func loadConfig() config {
 
 func (a *app) healthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (a *app) demoUI(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write([]byte(`<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>testTaskFW demoUi</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;max-width:900px;margin:24px auto;padding:0 16px}
+    h1{margin:0 0 8px} .muted{color:#555}
+    .row{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+    input,textarea,button{font:inherit}
+    input,textarea{width:100%;padding:8px;border:1px solid #bbb;border-radius:8px}
+    textarea{min-height:120px}
+    button{padding:8px 12px;border:1px solid #333;background:#111;color:#fff;border-radius:8px;cursor:pointer}
+    pre{background:#111;color:#0f0;padding:12px;border-radius:8px;overflow:auto}
+  </style>
+</head>
+<body>
+  <h1>demoUi</h1>
+  <p class="muted">Небольшой экран для демонстрации API без Postman.</p>
+  <label>GUID пользователя</label>
+  <input id="guid" value="123e4567-e89b-12d3-a456-426614174000">
+  <div class="row">
+    <button onclick="getPair()">Получить пару токенов</button>
+    <button onclick="refreshPair()">Обновить пару (refresh)</button>
+    <button onclick="replayOld()">Повторить старый refresh (должен быть 401)</button>
+  </div>
+  <label>Текущая пара</label>
+  <textarea id="current" spellcheck="false"></textarea>
+  <label>Предыдущая пара</label>
+  <textarea id="previous" spellcheck="false"></textarea>
+  <h3>Ответ</h3>
+  <pre id="out">Готово к запросам.</pre>
+  <script>
+    const out = document.getElementById('out');
+    const current = document.getElementById('current');
+    const previous = document.getElementById('previous');
+    const guid = document.getElementById('guid');
+    async function getPair() {
+      const res = await fetch('/api/v1/token?guid=' + encodeURIComponent(guid.value));
+      const data = await res.json();
+      if (res.ok) current.value = JSON.stringify(data, null, 2);
+      out.textContent = JSON.stringify({status: res.status, body: data}, null, 2);
+    }
+    async function refreshPair() {
+      if (!current.value.trim()) return out.textContent = 'Сначала получите пару токенов.';
+      const body = JSON.parse(current.value);
+      previous.value = current.value;
+      const res = await fetch('/api/v1/refresh', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(body)
+      });
+      const data = await res.json();
+      if (res.ok) current.value = JSON.stringify(data, null, 2);
+      out.textContent = JSON.stringify({status: res.status, body: data}, null, 2);
+    }
+    async function replayOld() {
+      if (!previous.value.trim()) return out.textContent = 'Сначала сделайте refresh, чтобы появилась предыдущая пара.';
+      const body = JSON.parse(previous.value);
+      const res = await fetch('/api/v1/refresh', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(body)
+      });
+      const data = await res.json();
+      out.textContent = JSON.stringify({status: res.status, body: data}, null, 2);
+    }
+  </script>
+</body>
+</html>`))
 }
 
 func (a *app) issuePair(w http.ResponseWriter, r *http.Request) {
@@ -322,10 +398,8 @@ func (a *app) buildAccessToken(guid, sessionID, jti string) (string, error) {
 }
 
 func (a *app) parseAccessToken(raw string) (*refreshClaims, error) {
-	claims := &refreshClaims{}
-	parser := jwt.NewParser(jwt.WithoutClaimsValidation())
-	token, err := parser.ParseWithClaims(raw, claims, func(t *jwt.Token) (interface{}, error) {
-		if t.Method != jwt.SigningMethodHS512 {
+	token, err := jwt.Parse(raw, func(t *jwt.Token) (interface{}, error) {
+		if t.Method == nil || t.Method.Alg() != jwt.SigningMethodHS512.Alg() {
 			return nil, errors.New("unexpected signing method")
 		}
 		return []byte(a.cfg.accessSecret), nil
@@ -333,10 +407,25 @@ func (a *app) parseAccessToken(raw string) (*refreshClaims, error) {
 	if err != nil || !token.Valid {
 		return nil, errors.New("invalid access token")
 	}
-	if claims.Subject == "" || claims.Session == "" || claims.ID == "" {
+
+	mapClaims, ok := token.Claims.(jwt.MapClaims)
+	if !ok {
+		return nil, errors.New("invalid claims")
+	}
+	sub, _ := mapClaims["sub"].(string)
+	sid, _ := mapClaims["sid"].(string)
+	jti, _ := mapClaims["jti"].(string)
+	if sub == "" || sid == "" || jti == "" {
 		return nil, errors.New("missing required claims")
 	}
-	return claims, nil
+	return &refreshClaims{
+		UserGUID: sub,
+		Session:  sid,
+		RegisteredClaims: jwt.RegisteredClaims{
+			Subject: sub,
+			ID:      jti,
+		},
+	}, nil
 }
 
 func ensureIndexes(ctx context.Context, c *mongo.Collection) error {
@@ -354,21 +443,16 @@ func ensureIndexes(ctx context.Context, c *mongo.Collection) error {
 }
 
 func generateRefreshToken() (string, error) {
-	b := make([]byte, 64)
+	// bcrypt accepts passwords up to 72 bytes; 48 random bytes become 64 base64url chars.
+	b := make([]byte, 48)
 	if _, err := rand.Read(b); err != nil {
 		return "", err
 	}
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-func withJSONContentType(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		next.ServeHTTP(w, r)
-	})
-}
-
 func writeJSON(w http.ResponseWriter, status int, payload interface{}) {
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
 }
